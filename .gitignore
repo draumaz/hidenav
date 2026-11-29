@@ -9,3 +9,6 @@
 .externalNativeBuild
 .cxx
 .kotlin
+
+# Release signing credentials
+keystore.properties
