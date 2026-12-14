@@ -29,12 +29,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
@@ -54,6 +57,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -173,32 +177,44 @@ fun HomeScreen(bridge: ShellBridge, prefs: Prefs) {
 
 @Composable
 private fun Footer() {
+    val uriHandler = LocalUriHandler.current
     val linkStyle = TextLinkStyles(
         SpanStyle(color = MaterialTheme.colorScheme.primary, textDecoration = TextDecoration.Underline),
     )
     val appName = stringResource(R.string.app_name)
     val version = stringResource(R.string.about_version, BuildConfig.VERSION_NAME)
     val author = stringResource(R.string.about_author, AUTHOR)
-    Text(
-        buildAnnotatedString {
-            withLink(LinkAnnotation.Url(REPO_URL, linkStyle)) { append(appName) }
-            append(" $version\n")
-            val start = length + author.indexOf(AUTHOR)
-            append(author)
-            addLink(LinkAnnotation.Url(AUTHOR_URL, linkStyle), start, start + AUTHOR.length)
-        },
-        style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        textAlign = TextAlign.Center,
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 12.dp, bottom = 8.dp),
-    )
+    ) {
+        Text(
+            buildAnnotatedString {
+                withLink(LinkAnnotation.Url(REPO_URL, linkStyle)) { append(appName) }
+                append(" $version\n")
+                val start = length + author.indexOf(AUTHOR)
+                append(author)
+                addLink(LinkAnnotation.Url(AUTHOR_URL, linkStyle), start, start + AUTHOR.length)
+            },
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(10.dp))
+        FilledTonalButton(onClick = { uriHandler.openUri(KOFI_URL) }) {
+            Icon(Icons.Rounded.Favorite, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+            Spacer(Modifier.width(ButtonDefaults.IconSpacing))
+            Text("Support on Ko-fi")
+        }
+    }
 }
 
 private const val REPO_URL = "https://github.com/draumaz/hidenav"
 private const val AUTHOR = "draumaz"
 private const val AUTHOR_URL = "https://github.com/draumaz"
+private const val KOFI_URL = "https://ko-fi.com/draumaz"
 
 @Composable
 private fun Header() {
