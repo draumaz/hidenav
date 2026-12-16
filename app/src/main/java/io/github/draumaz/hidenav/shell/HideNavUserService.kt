@@ -54,6 +54,13 @@ class HideNavUserService : IHideNavService.Stub() {
     private val topActivityTypeField by lazy {
         Class.forName("android.app.TaskInfo").getField("topActivityType")
     }
+    private val taskIdField by lazy { Class.forName("android.app.TaskInfo").getField("taskId") }
+    private val removeTaskMethod by lazy {
+        activityTasks.javaClass.methods.first { m ->
+            m.name == "removeTask" && m.parameterTypes.size == 1 &&
+                m.parameterTypes[0] == Int::class.javaPrimitiveType
+        }
+    }
 
     // Only touched on [handler]'s thread.
     private var foregroundListener: IForegroundListener? = null
@@ -61,8 +68,28 @@ class HideNavUserService : IHideNavService.Stub() {
     private var reportedAppInFront: Boolean? = null
     private var watching = false
     private val recheck = Runnable {
+        trackRecents()
         checkForeground()
         if (appDied) scheduleRespawn()
+    }
+    /** Focused fallback RecentsActivity task (type RECENTS) while it is in front. */
+    private var inRecents = false
+    private var recentsTaskId = 0
+    /** Whether the pill was hidden when [recentsTaskId] was brought to the front. */
+    private var recentsTaskHidden = false
+    private var cleanupRecentsTaskId = 0
+    private val cleanupRecents = Runnable {
+        val id = cleanupRecentsTaskId
+        cleanupRecentsTaskId = 0
+        if (id == 0) return@Runnable
+        val stillFocused = runCatching {
+            val info = focusedRootTaskInfoMethod.invoke(activityTasks) ?: return@runCatching false
+            topActivityTypeField.getInt(info) == ACTIVITY_TYPE_RECENTS && taskIdField.getInt(info) == id
+        }.getOrDefault(false)
+        if (stillFocused) return@Runnable
+        runCatching { removeTaskMethod.invoke(activityTasks, id) }
+            .onSuccess { Log.d(TAG, "removed background recents host $id: $it") }
+            .onFailure { Log.w(TAG, "removeTask($id) failed", it) }
     }
 
     // The app process, from [watchApp]. Only touched on [handler]'s thread.
@@ -113,6 +140,12 @@ class HideNavUserService : IHideNavService.Stub() {
     override fun setPillHidden(hidden: Boolean) {
         this.hidden = hidden
         applyFlag(hidden)
+        // Plain "hide pill" mode (no showOnHome/watchApp) still needs task events so the
+        // fallback RecentsActivity host is cleaned up; post onto the handler thread.
+        if (hidden) handler.post {
+            startWatching()
+            trackRecents()
+        }
     }
 
     override fun isPillHidden(): Boolean = hidden
@@ -347,6 +380,41 @@ class HideNavUserService : IHideNavService.Stub() {
     private fun isKeyguardLocked(): Boolean =
         isKeyguardLockedMethod.invoke(windowManager) as Boolean
 
+    /**
+     * Launcher routes overview through its fallback RecentsActivity task whenever SystemUI
+     * reports home disabled, which HideNav causes while holding DISABLE_HOME. That host can
+     * leave a task-menu popup attached to its views (e.g. after "App info"); because the task
+     * is reused each time overview opens, the popup reappears on every visit. Once the task
+     * leaves the foreground, remove it so the next overview starts with a fresh instance.
+     */
+    private fun trackRecents() {
+        val info = runCatching { focusedRootTaskInfoMethod.invoke(activityTasks) }.getOrNull() ?: return
+        val type = runCatching { topActivityTypeField.getInt(info) }.getOrDefault(-1)
+        if (type < 0) return
+        if (type == ACTIVITY_TYPE_RECENTS) {
+            handler.removeCallbacks(cleanupRecents)
+            cleanupRecentsTaskId = 0
+            val id = runCatching { taskIdField.getInt(info) }.getOrDefault(0)
+            if (!inRecents || id != recentsTaskId) {
+                inRecents = true
+                recentsTaskId = id
+                recentsTaskHidden = hidden
+            }
+            return
+        }
+        if (!inRecents) return
+        inRecents = false
+        val id = recentsTaskId
+        val clean = recentsTaskHidden && id != 0
+        recentsTaskId = 0
+        recentsTaskHidden = false
+        if (clean) {
+            cleanupRecentsTaskId = id
+            handler.removeCallbacks(cleanupRecents)
+            handler.postDelayed(cleanupRecents, RECENTS_CLEANUP_DELAY_MS)
+        }
+    }
+
     /** Whether the focused task is Launcher's home or Recents, rather than an app. */
     private fun isHomeInFront(): Boolean {
         val info = focusedRootTaskInfoMethod.invoke(activityTasks) ?: return false
@@ -478,6 +546,8 @@ class HideNavUserService : IHideNavService.Stub() {
         const val DISABLE_HOME = 0x00200000
         /** InputManager.INJECT_INPUT_EVENT_MODE_ASYNC */
         const val INJECT_MODE_ASYNC = 0
+        /** Let the closing transition finish before removing the fallback RecentsActivity task. */
+        const val RECENTS_CLEANUP_DELAY_MS = 500L
         /**
          * Head start for the lifted flag to reach Launcher before the replayed DOWN does.
          * On a Pixel 9 (Android 17) even 0 ms worked, but only by winning that race; this
