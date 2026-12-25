@@ -1,5 +1,6 @@
 package io.github.draumaz.hidenav.shell
 
+import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
@@ -17,6 +18,7 @@ import android.view.MotionEvent
 import io.github.draumaz.hidenav.IForegroundListener
 import io.github.draumaz.hidenav.IHideNavService
 import java.lang.reflect.Proxy
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
@@ -31,10 +33,13 @@ import kotlin.system.exitProcess
 class HideNavUserService : IHideNavService.Stub() {
 
     private val token: IBinder = Binder()
-    private val handler = Handler(HandlerThread("hidenav-shell").apply { start() }.looper)
+    private val handlerThread = HandlerThread("hidenav-shell").apply { start() }
+    private val handler = Handler(handlerThread.looper)
+    private val shellExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "hidenav-shell-cmd").apply { isDaemon = true }
+    }
 
     @Volatile private var hidden = false
-    @Volatile private var replaying = false
 
     private val statusBar: Any by lazy { service("statusbar", "com.android.internal.statusbar.IStatusBarService") }
     private val input: Any by lazy { service("input", "android.hardware.input.IInputManager") }
@@ -49,20 +54,20 @@ class HideNavUserService : IHideNavService.Stub() {
     private val capture by lazy { DisplayCapture(windowManager) }
     // Looked up once: Class.getMethods() copies the whole (large) method table on every call,
     // and these run on every task change and keyguard event.
-    private val isKeyguardLockedMethod by lazy { method(windowManager, "isKeyguardLocked") }
-    private val focusedRootTaskInfoMethod by lazy { method(activityTasks, "getFocusedRootTaskInfo") }
+    private val isKeyguardLockedMethod by lazy { windowManager.javaClass.getMethod("isKeyguardLocked") }
+    private val focusedRootTaskInfoMethod by lazy { activityTasks.javaClass.getMethod("getFocusedRootTaskInfo") }
     private val topActivityTypeField by lazy {
         Class.forName("android.app.TaskInfo").getField("topActivityType")
     }
     private val taskIdField by lazy { Class.forName("android.app.TaskInfo").getField("taskId") }
     private val removeTaskMethod by lazy {
-        activityTasks.javaClass.methods.first { m ->
-            m.name == "removeTask" && m.parameterTypes.size == 1 &&
-                m.parameterTypes[0] == Int::class.javaPrimitiveType
-        }
+        activityTasks.javaClass.getMethod("removeTask", Int::class.javaPrimitiveType)
     }
 
     // Only touched on [handler]'s thread.
+    private var replaying = false
+    private var liftingForReplay = false
+    private var respawning = false
     private var foregroundListener: IForegroundListener? = null
     private var showOnHome = false
     private var reportedAppInFront: Boolean? = null
@@ -133,50 +138,89 @@ class HideNavUserService : IHideNavService.Stub() {
         java.io.File("/proc/$pid/cmdline").readText().substringBefore('\u0000')
 
     override fun destroy() {
-        runCatching { applyFlag(false) }
+        handler.removeCallbacksAndMessages(null)
+        shellExecutor.shutdownNow()
+        handlerThread.quit()
+        try {
+            applyFlag(false)
+        } catch (_: Throwable) {
+            // Best-effort cleanup while tearing down the daemon.
+        }
         exitProcess(0)
     }
 
     override fun setPillHidden(hidden: Boolean) {
         this.hidden = hidden
-        applyFlag(hidden)
-        // Plain "hide pill" mode (no showOnHome/watchApp) still needs task events so the
-        // fallback RecentsActivity host is cleaned up; post onto the handler thread.
-        if (hidden) handler.post {
-            startWatching()
-            trackRecents()
+        handler.post {
+            if (!liftingForReplay) {
+                runCatching { applyFlag(hidden) }
+                    .onFailure { Log.w(TAG, "applyFlag($hidden) failed", it) }
+            }
+            // Plain "hide pill" mode (no showOnHome/watchApp) still needs task events so the
+            // fallback RecentsActivity host is cleaned up.
+            if (hidden) {
+                startWatching()
+                trackRecents()
+            }
         }
     }
 
     override fun isPillHidden(): Boolean = hidden
 
     override fun longPressHandle(x: Float, y: Float) {
-        if (replaying) return
-        replaying = true
-        // Launcher picks its input consumer on ACTION_DOWN from the SystemUI state at that
-        // moment, and refuses nav-handle long presses while home is disabled. So: lift the
-        // flag, give SystemUI -> Launcher a moment to see it, replay the press, and hide the
-        // pill again straight away: once the consumer is chosen, Launcher doesn't re-check
-        // the flag. Launcher's own timeout (450 ms, DeviceConfig launcher/LPNH_TIMEOUT_MS,
-        // which the shell isn't allowed to change) runs from the replayed DOWN.
-        applyFlag(false)
-        handler.postDelayed({
-            val down = SystemClock.uptimeMillis()
-            injectTouch(down, down, MotionEvent.ACTION_DOWN, x, y)
-            if (hidden) applyFlag(true)
-            handler.postDelayed({
-                injectTouch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y)
+        handler.post {
+            if (replaying) return@post
+            replaying = true
+            liftingForReplay = true
+            // Launcher picks its input consumer on ACTION_DOWN from the SystemUI state at that
+            // moment, and refuses nav-handle long presses while home is disabled. So: lift the
+            // flag, give SystemUI -> Launcher a moment to see it, replay the press, and hide the
+            // pill again straight away: once the consumer is chosen, Launcher doesn't re-check
+            // the flag. Launcher's own timeout (450 ms, DeviceConfig launcher/LPNH_TIMEOUT_MS,
+            // which the shell isn't allowed to change) runs from the replayed DOWN.
+            val lifted = runCatching { applyFlag(false) }
+                .onFailure { Log.w(TAG, "applyFlag(false) for longPress failed", it) }
+                .isSuccess
+            if (!lifted) {
+                liftingForReplay = false
                 replaying = false
-            }, RELEASE_AFTER_MS)
-        }, PROPAGATE_MS)
+                return@post
+            }
+            handler.postDelayed({
+                val down = SystemClock.uptimeMillis()
+                val injected = try {
+                    injectTouch(down, down, MotionEvent.ACTION_DOWN, x, y)
+                } finally {
+                    liftingForReplay = false
+                    if (hidden) {
+                        runCatching { applyFlag(true) }
+                            .onFailure { Log.w(TAG, "applyFlag(true) after longPress failed", it) }
+                    }
+                }
+                if (injected) {
+                    handler.postDelayed({
+                        try {
+                            injectTouch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y)
+                        } finally {
+                            replaying = false
+                        }
+                    }, RELEASE_AFTER_MS)
+                } else {
+                    replaying = false
+                }
+            }, PROPAGATE_MS)
+        }
     }
 
     override fun tap(x: Float, y: Float, delayMs: Long) {
         handler.postDelayed({
             val down = SystemClock.uptimeMillis()
-            injectTouch(down, down, MotionEvent.ACTION_DOWN, x, y)
-            injectTouch(down, down + 30, MotionEvent.ACTION_UP, x, y)
-        }, delayMs)
+            if (injectTouch(down, down, MotionEvent.ACTION_DOWN, x, y)) {
+                handler.postDelayed({
+                    injectTouch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y)
+                }, TAP_DURATION_MS)
+            }
+        }, delayMs.coerceAtLeast(0L))
     }
 
     override fun grantOverlayPermission(packageName: String): Boolean =
@@ -197,27 +241,35 @@ class HideNavUserService : IHideNavService.Stub() {
     }
 
     private fun runShell(vararg cmd: String): Boolean = runCatching {
-        val process = ProcessBuilder(*cmd).redirectErrorStream(true).start()
+        val process = ProcessBuilder(*cmd)
+            .redirectInput(ProcessBuilder.Redirect.from(DEV_NULL))
+            .redirectOutput(ProcessBuilder.Redirect.to(DEV_NULL))
+            .redirectErrorStream(true)
+            .start()
         try {
             if (!process.waitFor(SHELL_TIMEOUT_S, TimeUnit.SECONDS)) {
-                process.destroyForcibly()
                 Log.w(TAG, "command timed out: ${cmd.joinToString(" ")}")
                 return@runCatching false
             }
             process.exitValue() == 0
         } finally {
-            runCatching { process.inputStream.close() }
+            if (process.isAlive) process.destroyForcibly()
         }
     }.getOrDefault(false)
 
-    override fun sampleLuminance(left: Int, top: Int, right: Int, bottom: Int): Float = try {
-        val start = SystemClock.uptimeMillis()
-        capture.luminance(Rect(left, top, right, bottom)).also {
-            Log.d(TAG, "sampleLuminance=$it in ${SystemClock.uptimeMillis() - start} ms")
+    override fun sampleLuminance(left: Int, top: Int, right: Int, bottom: Int): Float {
+        val l = left.coerceAtLeast(0)
+        val t = top.coerceAtLeast(0)
+        if (right <= l || bottom <= t) return -1f
+        return try {
+            val start = SystemClock.uptimeMillis()
+            capture.luminance(Rect(l, t, right, bottom)).also {
+                Log.d(TAG, "sampleLuminance=$it in ${SystemClock.uptimeMillis() - start} ms")
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "sampleLuminance failed", e)
+            -1f
         }
-    } catch (t: Throwable) {
-        Log.w(TAG, "sampleLuminance failed", t)
-        -1f
     }
 
     override fun setForegroundListener(listener: IForegroundListener?) {
@@ -235,7 +287,13 @@ class HideNavUserService : IHideNavService.Stub() {
         handler.post {
             val old = this.appToken
             val oldDeath = appDeath
-            if (old != null && oldDeath != null) runCatching { old.unlinkToDeath(oldDeath, 0) }
+            if (old != null && oldDeath != null) {
+                try {
+                    old.unlinkToDeath(oldDeath, 0)
+                } catch (_: Exception) {
+                    // Token may already be dead or unlinked.
+                }
+            }
             this.appToken = null
             appDeath = null
             appDied = false
@@ -278,33 +336,50 @@ class HideNavUserService : IHideNavService.Stub() {
 
     /** Restarts the app after [respawnDelayMs], or waits for the next unlock (via [recheck]). */
     private fun scheduleRespawn() {
-        if (handler.hasCallbacks(respawn) || handler.hasCallbacks(attachTimeout)) return
+        if (respawning || handler.hasCallbacks(respawn) || handler.hasCallbacks(attachTimeout)) return
         val locked = runCatching { isKeyguardLocked() }.getOrDefault(false)
         if (!locked) handler.postDelayed(respawn, respawnDelayMs)
     }
 
     private fun respawnApp() {
         val pkg = appPackage ?: return
-        if (!appDied || runCatching { isKeyguardLocked() }.getOrDefault(false)) return
-        if (isForceStopped(pkg)) {
-            // The user stopped it on purpose; it registers again when they open it.
-            Log.d(TAG, "app was force-stopped; not restarting it")
-            appDied = false
-            appPackage = null
-            return
-        }
-        // Start the foreground service directly so the respawned process immediately gets
-        // perceptible priority instead of starting cached. Fall back to waking the Shizuku
-        // provider if that fails.
-        val ok = runShell("am", "start-foreground-service", "-n", "$pkg/$KEEP_ALIVE_SERVICE") ||
-            runShell("content", "call", "--uri", "content://$pkg.shizuku", "--method", "hidenav_wake")
-        Log.d(TAG, "restarted app: $ok")
-        if (ok) {
-            // Keep appDied = true until watchApp() confirms the process actually reconnected.
-            handler.postDelayed(attachTimeout, ATTACH_TIMEOUT_MS)
-        } else {
-            respawnDelayMs = (respawnDelayMs * 2).coerceAtMost(RESPAWN_MAX_MS)
-            scheduleRespawn()
+        if (!appDied || respawning || runCatching { isKeyguardLocked() }.getOrDefault(false)) return
+        respawning = true
+        runCatching {
+            shellExecutor.execute {
+                if (isForceStopped(pkg)) {
+                    // The user stopped it on purpose; it registers again when they open it.
+                    handler.post {
+                        respawning = false
+                        if (appPackage == pkg) {
+                            Log.d(TAG, "app was force-stopped; not restarting it")
+                            appDied = false
+                            appPackage = null
+                        }
+                    }
+                    return@execute
+                }
+                // Start the foreground service directly so the respawned process immediately gets
+                // perceptible priority instead of starting cached. Fall back to waking the Shizuku
+                // provider if that fails.
+                val ok = runShell("am", "start-foreground-service", "-n", "$pkg/$KEEP_ALIVE_SERVICE") ||
+                    runShell("content", "call", "--uri", "content://$pkg.shizuku", "--method", "hidenav_wake")
+                handler.post {
+                    respawning = false
+                    if (!appDied || appPackage != pkg) return@post
+                    Log.d(TAG, "restarted app: $ok")
+                    if (ok) {
+                        // Keep appDied = true until watchApp() confirms the process actually reconnected.
+                        handler.postDelayed(attachTimeout, ATTACH_TIMEOUT_MS)
+                    } else {
+                        respawnDelayMs = (respawnDelayMs * 2).coerceAtMost(RESPAWN_MAX_MS)
+                        scheduleRespawn()
+                    }
+                }
+            }
+        }.onFailure {
+            respawning = false
+            Log.w(TAG, "failed to schedule respawn", it)
         }
     }
 
@@ -328,6 +403,8 @@ class HideNavUserService : IHideNavService.Stub() {
      * listeners don't need to decode any arguments. They stay registered for the life of
      * this process; with no [foregroundListener] they cost one cheap check per event.
      */
+    // Hidden system listener interfaces are only accessible via reflection from the shell UID.
+    @SuppressLint("PrivateApi")
     private fun startWatching() {
         if (watching) return
         watching = true
@@ -336,14 +413,14 @@ class HideNavUserService : IHideNavService.Stub() {
             handler.post(recheck)
         }
         runCatching {
-            method(activityTasks, "registerTaskStackListener")
-                .invoke(activityTasks, eventListener("android.app.ITaskStackListener", onEvent))
+            val taskListenerClass = Class.forName("android.app.ITaskStackListener")
+            activityTasks.javaClass.getMethod("registerTaskStackListener", taskListenerClass)
+                .invoke(activityTasks, eventListener(taskListenerClass, onEvent))
         }.onFailure { Log.w(TAG, "registerTaskStackListener failed", it) }
         runCatching {
-            method(windowManager, "addKeyguardLockedStateListener").invoke(
-                windowManager,
-                eventListener("com.android.internal.policy.IKeyguardLockedStateListener", onEvent),
-            )
+            val keyguardListenerClass = Class.forName("com.android.internal.policy.IKeyguardLockedStateListener")
+            windowManager.javaClass.getMethod("addKeyguardLockedStateListener", keyguardListenerClass)
+                .invoke(windowManager, eventListener(keyguardListenerClass, onEvent))
         }.onFailure { Log.w(TAG, "addKeyguardLockedStateListener failed", it) }
     }
 
@@ -372,8 +449,10 @@ class HideNavUserService : IHideNavService.Stub() {
         // (without the fade animation) so the pill never gets stuck in the wrong state.
         if (showOnHome && hidden != appInFront) {
             hidden = appInFront
-            runCatching { applyFlag(appInFront) }
-                .onFailure { Log.w(TAG, "fallback applyFlag failed", it) }
+            if (!liftingForReplay) {
+                runCatching { applyFlag(appInFront) }
+                    .onFailure { Log.w(TAG, "fallback applyFlag failed", it) }
+            }
         }
     }
 
@@ -427,7 +506,7 @@ class HideNavUserService : IHideNavService.Stub() {
      * [onEvent] for every call, wrapped in a proxy of the interface so the hidden
      * register method accepts it (its Stub.Proxy only needs asBinder()).
      */
-    private fun eventListener(iface: String, onEvent: () -> Unit): Any {
+    private fun eventListener(type: Class<*>, onEvent: () -> Unit): Any {
         val binder = object : Binder() {
             override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
                 if (code in FIRST_CALL_TRANSACTION..LAST_CALL_TRANSACTION) {
@@ -437,36 +516,37 @@ class HideNavUserService : IHideNavService.Stub() {
                 return super.onTransact(code, data, reply, flags)
             }
         }
-        val type = Class.forName(iface)
         return Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { proxy, m, args ->
             when (m.name) {
                 "asBinder" -> binder
                 "hashCode" -> System.identityHashCode(proxy)
                 "equals" -> proxy === args?.firstOrNull()
-                "toString" -> "HideNav $iface"
+                "toString" -> "HideNav ${type.name}"
                 else -> null
             }
         }
     }
 
-    private fun method(target: Any, name: String) = target.javaClass.methods.first { it.name == name }
-
     private fun applyFlag(hide: Boolean) {
         disable.invoke(statusBar, if (hide) DISABLE_HOME else 0, token, SHELL_PACKAGE)
     }
 
-    private fun injectTouch(downTime: Long, eventTime: Long, action: Int, x: Float, y: Float) {
+    private fun injectTouch(downTime: Long, eventTime: Long, action: Int, x: Float, y: Float): Boolean {
         val event = MotionEvent.obtain(downTime, eventTime, action, x, y, 0)
         event.source = InputDevice.SOURCE_TOUCHSCREEN
-        try {
+        return try {
             inject.invoke(input, event, INJECT_MODE_ASYNC)
+            true
         } catch (t: Throwable) {
             Log.w(TAG, "inject failed", t)
+            false
         } finally {
             event.recycle()
         }
     }
 
+    // Hidden system services are only accessible via reflection from the shell UID.
+    @SuppressLint("PrivateApi")
     private fun service(name: String, iface: String): Any {
         val binder = Class.forName("android.os.ServiceManager")
             .getMethod("getService", String::class.java).invoke(null, name) as IBinder
@@ -475,18 +555,24 @@ class HideNavUserService : IHideNavService.Stub() {
 
     /**
      * Captures part of the screen through IWindowManager.captureDisplay, which the shell may
-     * call because it holds READ_FRAME_BUFFER. Written against Android 17's
-     * android.window.ScreenCaptureInternal; Launcher samples the same area to choose its
-     * pill colour.
+     * call because it holds READ_FRAME_BUFFER. Uses Android 17's
+     * android.window.ScreenCaptureInternal, falling back to Android 14-16's
+     * android.window.ScreenCapture; Launcher samples the same area to choose its pill colour.
      */
+    @SuppressLint("PrivateApi")
     private class DisplayCapture(private val windowManager: Any) {
-        private val internal = Class.forName("android.window.ScreenCaptureInternal")
-        private val argsBuilder = Class.forName("android.window.ScreenCaptureInternal\$CaptureArgs\$Builder")
-        private val argsClass = Class.forName("android.window.ScreenCaptureInternal\$CaptureArgs")
-        private val listenerClass = Class.forName("android.window.ScreenCaptureInternal\$ScreenCaptureListener")
-        private val syncListenerClass =
-            Class.forName("android.window.ScreenCaptureInternal\$SynchronousScreenCaptureListener")
-        private val bufferClass = Class.forName("android.window.ScreenCaptureInternal\$ScreenshotHardwareBuffer")
+        private val baseName = try {
+            Class.forName("android.window.ScreenCaptureInternal")
+            "android.window.ScreenCaptureInternal"
+        } catch (_: ClassNotFoundException) {
+            "android.window.ScreenCapture"
+        }
+        private val internal = Class.forName(baseName)
+        private val argsBuilder = Class.forName("$baseName\$CaptureArgs\$Builder")
+        private val argsClass = Class.forName("$baseName\$CaptureArgs")
+        private val listenerClass = Class.forName("$baseName\$ScreenCaptureListener")
+        private val syncListenerClass = Class.forName("$baseName\$SynchronousScreenCaptureListener")
+        private val bufferClass = Class.forName("$baseName\$ScreenshotHardwareBuffer")
         private val captureDisplay = windowManager.javaClass.getMethod(
             "captureDisplay", Int::class.java, argsClass, listenerClass,
         )
@@ -496,7 +582,7 @@ class HideNavUserService : IHideNavService.Stub() {
         private val createSyncCaptureListener = internal.getMethod("createSyncCaptureListener")
         private val getBuffer = syncListenerClass.getMethod("getBuffer")
         private val asBitmap = bufferClass.getMethod("asBitmap")
-        private val close = bufferClass.getMethod("close")
+        private val close = runCatching { bufferClass.getMethod("close") }.getOrNull()
 
         fun luminance(crop: Rect): Float {
             val builder = newBuilder.newInstance()
@@ -506,12 +592,19 @@ class HideNavUserService : IHideNavService.Stub() {
             captureDisplay.invoke(windowManager, DEFAULT_DISPLAY, args, listener)
             val buffer = getBuffer.invoke(listener) ?: error("no buffer")
             try {
-                val hardware = asBitmap.invoke(buffer) as Bitmap
-                val bitmap = hardware.copy(Bitmap.Config.ARGB_8888, false)
-                hardware.recycle()
-                val pixels = IntArray(bitmap.width * bitmap.height)
-                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                bitmap.recycle()
+                val hardware = asBitmap.invoke(buffer) as? Bitmap ?: error("no bitmap")
+                val bitmap = try {
+                    hardware.copy(Bitmap.Config.ARGB_8888, false) ?: error("bitmap copy failed")
+                } finally {
+                    hardware.recycle()
+                }
+                val pixels = try {
+                    IntArray(bitmap.width * bitmap.height).also {
+                        bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                    }
+                } finally {
+                    bitmap.recycle()
+                }
                 // Rec. 709 luma on the encoded values, as SurfaceFlinger's region sampling
                 // (and so Launcher's pill colour) uses.
                 // A plain loop: map/average would box every pixel.
@@ -522,7 +615,7 @@ class HideNavUserService : IHideNavService.Stub() {
                 }
                 return (sum / pixels.size / 255.0).toFloat()
             } finally {
-                close.invoke(buffer)
+                close?.invoke(buffer)
             }
         }
     }
@@ -535,6 +628,8 @@ class HideNavUserService : IHideNavService.Stub() {
         const val ACTIVITY_TYPE_RECENTS = 3
         const val SHELL_PACKAGE = "com.android.shell"
         const val SHELL_TIMEOUT_S = 5L
+        val DEV_NULL = java.io.File("/dev/null")
+        const val TAP_DURATION_MS = 30L
         const val KEEP_ALIVE_SERVICE = "io.github.draumaz.hidenav.KeepAliveService"
         const val RESPAWN_MIN_MS = 500L
         const val RESPAWN_MAX_MS = 5 * 60_000L

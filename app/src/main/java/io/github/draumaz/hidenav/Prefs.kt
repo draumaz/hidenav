@@ -5,6 +5,7 @@ import androidx.core.content.edit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.updateAndGet
 
 /** What the user asked for. [ShellBridge] makes the device match it whenever Shizuku is up. */
 data class Settings(
@@ -20,13 +21,12 @@ class Prefs(context: Context) {
     val settings: StateFlow<Settings> = _settings.asStateFlow()
 
     fun update(transform: (Settings) -> Settings) {
-        val next = transform(_settings.value)
+        val next = _settings.updateAndGet(transform)
         prefs.edit {
             putBoolean(KEY_HIDE, next.hidePill)
             putBoolean(KEY_CTS, next.keepCircleToSearch)
             putBoolean(KEY_SHOW_ON_HOME, next.showOnHome)
         }
-        _settings.value = next
     }
 
     private fun read() = Settings(

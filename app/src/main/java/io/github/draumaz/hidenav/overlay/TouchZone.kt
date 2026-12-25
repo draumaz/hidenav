@@ -2,6 +2,7 @@ package io.github.draumaz.hidenav.overlay
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
@@ -12,6 +13,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.WindowManager
 import io.github.draumaz.hidenav.IHideNavService
 import java.util.concurrent.Executors
@@ -39,8 +41,8 @@ import kotlin.math.roundToInt
  * and the copy fades out. On the home screen the strip stays untouchable ([interactive]),
  * so Launcher's own long press works there.
  *
- * A visible overlay window also keeps this process at perceptible priority, so no
- * foreground-service notification is needed to keep the strip alive.
+ * [io.github.draumaz.hidenav.KeepAliveService] handles background survival when the overlay
+ * window is hidden (on the lock screen, with the screen off, or inside secure apps).
  */
 class TouchZone(
     private val context: Context,
@@ -51,8 +53,13 @@ class TouchZone(
     /** Screen sampling is a blocking binder call into the shell service; keep it off main. */
     private val sampler = Executors.newSingleThreadExecutor()
     private var view: ZoneView? = null
-    private val params by lazy { layoutParams() }
+    private var params = layoutParams()
     private var pendingCover: (() -> Unit)? = null
+    private var passThroughActive = false
+    private val restoreTouchable = Runnable {
+        passThroughActive = false
+        setTouchable(interactive)
+    }
 
     /**
      * Whether the strip takes touches. Off while Launcher's own pill is showing, and when
@@ -62,11 +69,12 @@ class TouchZone(
         set(value) {
             if (field == value) return
             field = value
-            setTouchable(value)
+            if (!passThroughActive) setTouchable(value)
         }
 
     fun show() {
         if (view != null) return
+        params = layoutParams()
         // Re-sync in case hide() cancelled a passThroughTap() restore while FLAG_NOT_TOUCHABLE was set.
         applyTouchableFlag(interactive)
         val zone = ZoneView(context)
@@ -75,7 +83,13 @@ class TouchZone(
             view = zone
             // The first capture is slow (reflection, graphics setup in the shell process).
             // Do it now so the first hold gets its colour in time.
-            sampler.execute { service()?.runCatching { sampleLuminance(0, 0, 1, 1) } }
+            sampler.execute {
+                try {
+                    service()?.sampleLuminance(0, 0, 1, 1)
+                } catch (_: Throwable) {
+                    // Warm-up capture is best-effort.
+                }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "addView failed", e)
         }
@@ -84,8 +98,13 @@ class TouchZone(
     fun hide() {
         val zone = view ?: return
         view = null
+        passThroughActive = false
         main.removeCallbacksAndMessages(null)
-        runCatching { windowManager.removeView(zone) }
+        try {
+            windowManager.removeView(zone)
+        } catch (_: Exception) {
+            // View may already be detached.
+        }
         finishCover()
     }
 
@@ -137,11 +156,11 @@ class TouchZone(
         }
     }
 
-    @SuppressLint("DiscouragedApi", "InternalInsetResource")
     private fun navBarHeight(): Int {
-        val res = context.resources
-        val id = res.getIdentifier("navigation_bar_height", "dimen", "android")
-        return if (id != 0) res.getDimensionPixelSize(id) else (24 * res.displayMetrics.density).roundToInt()
+        val inset = windowManager.currentWindowMetrics.windowInsets
+            .getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())
+            .bottom
+        return if (inset > 0) inset else (24 * context.resources.displayMetrics.density).roundToInt()
     }
 
     private fun applyTouchableFlag(touchable: Boolean) {
@@ -155,25 +174,46 @@ class TouchZone(
     private fun setTouchable(touchable: Boolean) {
         applyTouchableFlag(touchable)
         val zone = view ?: return
-        runCatching { windowManager.updateViewLayout(zone, params) }
+        try {
+            windowManager.updateViewLayout(zone, params)
+        } catch (_: Exception) {
+            // View may be detaching.
+        }
     }
 
     private inner class ZoneView(context: Context) : View(context) {
-        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private var slop = ViewConfiguration.get(context).scaledTouchSlop
         private var downX = 0f
         private var downY = 0f
         private var tracking = false
         /** Set while our own replayed long press is in flight, so we ignore its events. */
         private var replaying = false
 
-        private val density = resources.displayMetrics.density
-        private val pillWidth = PILL_WIDTH_DP * density
-        private val pillHeight = PILL_HEIGHT_DP * density
+        private var pillWidth = PILL_WIDTH_DP * resources.displayMetrics.density
+        private var pillHeight = PILL_HEIGHT_DP * resources.displayMetrics.density
         private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = PILL_LIGHT }
         private val location = IntArray(2)
 
         init {
             alpha = 0f
+        }
+
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            super.onConfigurationChanged(newConfig)
+            slop = ViewConfiguration.get(context).scaledTouchSlop
+            val density = resources.displayMetrics.density
+            pillWidth = PILL_WIDTH_DP * density
+            pillHeight = PILL_HEIGHT_DP * density
+            params.width = (ZONE_WIDTH_DP * density).roundToInt()
+            params.height = navBarHeight()
+            if (view === this) {
+                try {
+                    windowManager.updateViewLayout(this, params)
+                } catch (_: Exception) {
+                    // View may be detaching.
+                }
+            }
+            invalidate()
         }
 
         // A single opaque shape: fading it needs no offscreen layer.
@@ -195,8 +235,17 @@ class TouchZone(
 
         private val hold = Runnable {
             tracking = false
+            val shell = service()
+            if (shell == null) {
+                fadeOut.run()
+                return@Runnable
+            }
             replaying = true
-            service()?.runCatching { longPressHandle(downX, downY) }
+            try {
+                shell.longPressHandle(downX, downY)
+            } catch (_: Exception) {
+                // Shell service may have disconnected mid-hold.
+            }
             // Keep our pill up until Launcher's real one has flashed and gone again.
             main.postDelayed(fadeOut, PILL_DWELL_MS)
             main.postDelayed({ replaying = false }, REPLAY_GUARD_MS)
@@ -288,13 +337,26 @@ class TouchZone(
             if (replaying) return true
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    if (pendingCover != null) {
+                        main.removeCallbacks(handOver)
+                        finishCover()
+                    }
+                    main.removeCallbacks(sample)
+                    main.removeCallbacks(fadeIn)
+                    main.removeCallbacks(fadeOut)
+                    main.removeCallbacks(hold)
+                    animate().cancel()
                     downX = event.rawX
                     downY = event.rawY
                     tracking = true
-                    main.removeCallbacks(fadeOut)
                     main.postDelayed(sample, SAMPLE_DELAY_MS)
                     main.postDelayed(fadeIn, FADE_IN_DELAY_MS)
                     main.postDelayed(hold, HOLD_MS)
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> if (tracking) {
+                    tracking = false
+                    main.removeCallbacks(hold)
+                    fadeOut.run()
                 }
                 MotionEvent.ACTION_MOVE -> if (tracking &&
                     (abs(event.rawX - downX) > slop || abs(event.rawY - downY) > slop)
@@ -323,10 +385,16 @@ class TouchZone(
 
         private fun passThroughTap(x: Float, y: Float) {
             val shell = service() ?: return
+            passThroughActive = true
             setTouchable(false)
             // The delay lets the untouchable flag reach InputDispatcher before the tap does.
-            shell.runCatching { tap(x, y, TAP_DELAY_MS) }
-            main.postDelayed({ setTouchable(interactive) }, TAP_DELAY_MS + 200)
+            try {
+                shell.tap(x, y, TAP_DELAY_MS)
+            } catch (_: Exception) {
+                // Shell service may have disconnected.
+            }
+            main.removeCallbacks(restoreTouchable)
+            main.postDelayed(restoreTouchable, TAP_DELAY_MS + 200)
         }
     }
 

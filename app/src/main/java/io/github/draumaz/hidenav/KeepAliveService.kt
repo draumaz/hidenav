@@ -68,7 +68,14 @@ class KeepAliveService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        isRunning = true
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        isRunning = false
+        onStopped?.invoke()
+        super.onDestroy()
     }
 
     companion object {
@@ -76,11 +83,13 @@ class KeepAliveService : Service() {
         private const val CHANNEL_ID = "hidenav_active"
         private const val NOTIFICATION_ID = 1
 
-        fun start(context: Context) {
-            runCatching {
-                context.startForegroundService(Intent(context, KeepAliveService::class.java))
-            }.onFailure { Log.w(TAG, "startForegroundService failed", it) }
-        }
+        @Volatile var isRunning = false
+            private set
+        @Volatile var onStopped: (() -> Unit)? = null
+
+        fun start(context: Context): Boolean = runCatching {
+            context.startForegroundService(Intent(context, KeepAliveService::class.java))
+        }.onFailure { Log.w(TAG, "startForegroundService failed", it) }.isSuccess
 
         fun stop(context: Context) {
             runCatching {

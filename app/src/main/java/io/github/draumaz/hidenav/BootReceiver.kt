@@ -10,5 +10,11 @@ import android.content.Intent
  * deliver the binder (and restart this process) later.
  */
 class BootReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) = Unit
+    override fun onReceive(context: Context, intent: Intent) {
+        when (intent.action) {
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            -> (context.applicationContext as? HideNavApp)?.bridge?.refresh()
+        }
+    }
 }

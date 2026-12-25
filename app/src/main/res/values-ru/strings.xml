@@ -35,4 +35,5 @@
     <string name="notification_text">Скрывает полоску жестов</string>
 
     <string name="about_author">автор: %1$s</string>
+    <string name="support_kofi">Поддержать на Ko-fi</string>
 </resources>

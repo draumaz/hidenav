@@ -106,13 +106,12 @@ fun HomeScreen(bridge: ShellBridge, prefs: Prefs) {
                     Header()
 
                     SectionLabel(stringResource(R.string.section_shizuku))
-                    ShizukuRow(state) {
-                        when (state) {
-                            ShizukuState.NEEDS_PERMISSION -> bridge.requestPermission()
-                            ShizukuState.NOT_RUNNING -> openShizuku(context)
-                            else -> Unit
-                        }
+                    val onShizukuClick: (() -> Unit)? = when (state) {
+                        ShizukuState.NEEDS_PERMISSION -> ({ bridge.requestPermission() })
+                        ShizukuState.NOT_RUNNING -> ({ openShizuku(context) })
+                        else -> null
                     }
+                    ShizukuRow(state, onShizukuClick)
 
                     SectionLabel(stringResource(R.string.section_navigation))
                     SettingRow(
@@ -194,19 +193,28 @@ private fun Footer() {
             buildAnnotatedString {
                 withLink(LinkAnnotation.Url(REPO_URL, linkStyle)) { append(appName) }
                 append(" $version\n")
-                val start = length + author.indexOf(AUTHOR)
+                val authorIndex = author.indexOf(AUTHOR)
+                val start = length + authorIndex
                 append(author)
-                addLink(LinkAnnotation.Url(AUTHOR_URL, linkStyle), start, start + AUTHOR.length)
+                if (authorIndex >= 0) {
+                    addLink(LinkAnnotation.Url(AUTHOR_URL, linkStyle), start, start + AUTHOR.length)
+                }
             },
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(10.dp))
-        FilledTonalButton(onClick = { uriHandler.openUri(KOFI_URL) }) {
+        FilledTonalButton(onClick = {
+            try {
+                uriHandler.openUri(KOFI_URL)
+            } catch (_: Exception) {
+                // No browser installed to handle external links.
+            }
+        }) {
             Icon(Icons.Rounded.Favorite, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
             Spacer(Modifier.width(ButtonDefaults.IconSpacing))
-            Text("Support on Ko-fi")
+            Text(stringResource(R.string.support_kofi))
         }
     }
 }
@@ -254,7 +262,7 @@ private fun Header() {
 }
 
 @Composable
-private fun ShizukuRow(state: ShizukuState, onClick: () -> Unit) {
+private fun ShizukuRow(state: ShizukuState, onClick: (() -> Unit)?) {
     val (icon, title, detail) = when (state) {
         ShizukuState.READY -> Triple(Icons.Rounded.CheckCircle, R.string.shizuku_ready, R.string.shizuku_ready_detail)
         ShizukuState.CONNECTING -> Triple(Icons.Rounded.HourglassTop, R.string.shizuku_connecting, R.string.shizuku_connecting_detail)
@@ -294,7 +302,7 @@ private fun SettingRow(
     highlighted: Boolean = false,
     checked: Boolean? = null,
     onCheckedChange: (Boolean) -> Unit = {},
-    onClick: () -> Unit = {},
+    onClick: (() -> Unit)? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val rowModifier = if (checked != null) {
@@ -307,17 +315,7 @@ private fun SettingRow(
             onValueChange = onCheckedChange,
         )
     } else Modifier
-    Surface(
-        onClick = onClick,
-        enabled = enabled && checked == null,
-        shape = shape,
-        color = MaterialTheme.colorScheme.surfaceBright,
-        interactionSource = interaction,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(bottom = 2.dp)
-            .pressScale(interaction),
-    ) {
+    val content: @Composable () -> Unit = {
         Row(rowModifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             val alpha = if (enabled) 1f else 0.38f
             val badge = if (highlighted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer
@@ -352,6 +350,37 @@ private fun SettingRow(
                 )
             }
         }
+    }
+    when {
+        checked != null -> Surface(
+            shape = shape,
+            color = MaterialTheme.colorScheme.surfaceBright,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 2.dp)
+                .pressScale(interaction),
+            content = content,
+        )
+        onClick != null -> Surface(
+            onClick = onClick,
+            enabled = enabled,
+            shape = shape,
+            color = MaterialTheme.colorScheme.surfaceBright,
+            interactionSource = interaction,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 2.dp)
+                .pressScale(interaction),
+            content = content,
+        )
+        else -> Surface(
+            shape = shape,
+            color = MaterialTheme.colorScheme.surfaceBright,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 2.dp),
+            content = content,
+        )
     }
 }
 
@@ -394,7 +423,11 @@ private fun Modifier.pressScale(interaction: MutableInteractionSource, pressed: 
 private fun openShizuku(context: Context) {
     val intent = SHIZUKU_PACKAGES.firstNotNullOfOrNull { context.packageManager.getLaunchIntentForPackage(it) }
         ?: return
-    context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    try {
+        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (_: Exception) {
+        // Ignore if the target activity cannot be launched.
+    }
 }
 
 private val SHIZUKU_PACKAGES = listOf("kerneldroid.nightzuku", "moe.shizuku.privileged.api")

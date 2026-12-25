@@ -3,7 +3,7 @@ package io.github.draumaz.hidenav
 import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
-import android.content.pm.PackageManager
+import android.os.DeadObjectException
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -37,8 +37,8 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val touchZone = TouchZone(context) { _service.value }
 
-    /** From the shell service, while "show outside apps" is on. */
-    private val appInFront = MutableStateFlow(true)
+    /** From the shell service, while "show outside apps" is on; null until first report. */
+    private val appInFront = MutableStateFlow<Boolean?>(null)
     private val foregroundListener = object : IForegroundListener.Stub() {
         override fun onAppInFrontChanged(appInFront: Boolean) {
             main.post { this@ShellBridge.appInFront.value = appInFront }
@@ -55,6 +55,18 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
     private var watchedBy: IHideNavService? = null
     /** Whether we've asked the current shell service to grant Doze / background exemption. */
     private var exemptedBy: IHideNavService? = null
+    /** Service currently running an async [IHideNavService.grantBackgroundExemption] call. */
+    private var exemptingFor: IHideNavService? = null
+    /** Service we've already tried [IHideNavService.grantOverlayPermission] with. */
+    private var overlayAttemptedFor: IHideNavService? = null
+    /** Whether a bindUserService call is currently in flight. */
+    private var binding = false
+    private val bindTimeout = Runnable {
+        if (binding && _service.value == null) {
+            binding = false
+            refresh()
+        }
+    }
     /** Whether the foreground keep-alive service should currently be running. */
     @Volatile private var wantKeepAlive = false
     private var keepAliveStarted = false
@@ -72,27 +84,41 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder?) {
-            if (binder == null || !binder.pingBinder()) return
-            _service.value = IHideNavService.Stub.asInterface(binder)
-            _state.value = ShizukuState.READY
+            main.post {
+                binding = false
+                main.removeCallbacks(bindTimeout)
+                if (binder == null || !binder.pingBinder()) {
+                    refresh()
+                    return@post
+                }
+                _service.value = IHideNavService.Stub.asInterface(binder)
+                _state.value = ShizukuState.READY
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
-            _service.value = null
-            refresh()
-        }
-    }
-
-    fun start() {
-        Shizuku.addBinderReceivedListenerSticky { main.post(::refresh) }
-        Shizuku.addBinderDeadListener {
             main.post {
+                binding = false
+                main.removeCallbacks(bindTimeout)
                 _service.value = null
                 refresh()
             }
         }
-        Shizuku.addRequestPermissionResultListener { _, result ->
-            if (result == PackageManager.PERMISSION_GRANTED) main.post(::refresh)
+    }
+
+    fun start() {
+        KeepAliveService.onStopped = { main.post { keepAliveStarted = false } }
+        Shizuku.addBinderReceivedListenerSticky { main.post(::refresh) }
+        Shizuku.addBinderDeadListener {
+            main.post {
+                binding = false
+                main.removeCallbacks(bindTimeout)
+                _service.value = null
+                refresh()
+            }
+        }
+        Shizuku.addRequestPermissionResultListener { _, _ ->
+            main.post(::refresh)
         }
         scope.launch {
             combine(_service, prefs.settings, appInFront) { service, settings, inFront -> Triple(service, settings, inFront) }
@@ -104,26 +130,61 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
         if (Shizuku.pingBinder() && !Shizuku.isPreV11()) Shizuku.requestPermission(REQUEST_CODE)
     }
 
-    /** Re-reads Shizuku's state; called on binder events and whenever the UI resumes. */
-    fun refresh() {
-        val next = when {
-            !Shizuku.pingBinder() -> ShizukuState.NOT_RUNNING
-            Shizuku.isPreV11() -> ShizukuState.UNSUPPORTED
-            Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED -> ShizukuState.NEEDS_PERMISSION
-            _service.value != null -> ShizukuState.READY
-            else -> {
-                runCatching { Shizuku.bindUserService(args, connection) }
-                    .onFailure { Log.w(TAG, "bindUserService failed", it) }
-                ShizukuState.CONNECTING
-            }
-        }
-        _state.value = next
-        if (next != ShizukuState.READY && next != ShizukuState.CONNECTING) {
-            stopKeepAlive()
+    private fun onServiceDead(service: IHideNavService) {
+        if (_service.value === service) {
+            _service.value = null
+            refresh()
         }
     }
 
-    private fun apply(service: IHideNavService?, settings: Settings, appInFront: Boolean) {
+    /** Re-reads Shizuku's state; called on binder events and whenever the UI resumes. */
+    fun refresh() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post(::refresh)
+            return
+        }
+        val current = _service.value
+        val liveService = current?.takeIf { runCatching { it.asBinder().pingBinder() }.getOrDefault(false) }
+        if (current != null && liveService == null) {
+            _service.value = null
+        }
+        val next = when {
+            !Shizuku.pingBinder() -> ShizukuState.NOT_RUNNING
+            Shizuku.isPreV11() -> ShizukuState.UNSUPPORTED
+            Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED -> ShizukuState.NEEDS_PERMISSION
+            liveService != null -> ShizukuState.READY
+            else -> {
+                if (!binding) {
+                    binding = true
+                    val bound = runCatching { Shizuku.bindUserService(args, connection) }
+                        .onFailure { Log.w(TAG, "bindUserService failed", it) }
+                        .isSuccess
+                    if (bound) {
+                        main.removeCallbacks(bindTimeout)
+                        main.postDelayed(bindTimeout, BIND_TIMEOUT_MS)
+                    } else {
+                        binding = false
+                    }
+                }
+                if (binding || Shizuku.pingBinder()) ShizukuState.CONNECTING else ShizukuState.NOT_RUNNING
+            }
+        }
+        if (next != ShizukuState.READY && next != ShizukuState.CONNECTING) {
+            binding = false
+            main.removeCallbacks(bindTimeout)
+            _service.value = null
+            _state.value = next
+            stopKeepAlive()
+            return
+        }
+        _state.value = next
+        if (liveService != null) {
+            overlayAttemptedFor = null
+            apply(liveService, prefs.settings.value, appInFront.value)
+        }
+    }
+
+    private fun apply(service: IHideNavService?, settings: Settings, appInFront: Boolean?) {
         val showOnHome = settings.hidePill && settings.showOnHome
         val needed = showOnHome || (settings.hidePill && settings.keepCircleToSearch)
         if (!needed) {
@@ -134,7 +195,11 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
             showOnHomeService = null
             watchedBy = null
             exemptedBy = null
+            exemptingFor = null
+            overlayAttemptedFor = null
             wantHidden = false
+            covering = false
+            this.appInFront.value = null
             touchZone.hide()
             return
         }
@@ -148,6 +213,9 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
             try {
                 service.watchApp(if (needed) appToken else null, context.packageName)
                 watchedBy = if (needed) service else null
+            } catch (_: DeadObjectException) {
+                onServiceDead(service)
+                return
             } catch (e: Exception) {
                 Log.w(TAG, "watchApp failed", e)
             }
@@ -157,35 +225,62 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
                 service.setShowOnHome(showOnHome)
                 showOnHomeService = service
                 lastShowOnHome = showOnHome
+            } catch (_: DeadObjectException) {
+                onServiceDead(service)
+                return
             } catch (e: Exception) {
                 Log.w(TAG, "setShowOnHome failed", e)
             }
         }
         if (showOnHome != (listeningTo === service)) {
             try {
-                service.setForegroundListener(if (showOnHome) foregroundListener else null)
-                listeningTo = if (showOnHome) service else null
-                // Until the service reports, treat it like before: hidden everywhere.
-                if (!showOnHome) this.appInFront.value = true
+                if (showOnHome) {
+                    this.appInFront.value = null
+                    service.setForegroundListener(foregroundListener)
+                    listeningTo = service
+                } else {
+                    service.setForegroundListener(null)
+                    listeningTo = null
+                    this.appInFront.value = null
+                }
+            } catch (_: DeadObjectException) {
+                onServiceDead(service)
+                return
             } catch (e: Exception) {
                 Log.w(TAG, "setForegroundListener failed", e)
             }
         }
-        val hide = settings.hidePill && (!showOnHome || appInFront)
+
+        if (needed) {
+            if (AndroidSettings.canDrawOverlays(context)) {
+                touchZone.show()
+            } else {
+                requestOverlayPermission(service)
+            }
+        } else {
+            touchZone.hide()
+        }
+
+        // Wait for the immediate onAppInFrontChanged callback so startup/respawn on Home or
+        // the lock screen doesn't briefly hide and un-hide the pill.
+        if (showOnHome && (appInFront == null || listeningTo !== service)) {
+            touchZone.interactive = false
+            return
+        }
+
+        val hide = settings.hidePill && (!showOnHome || appInFront == true)
         wantHidden = hide
 
         // The strip draws the hand-over animation, and with Circle to Search kept it takes
         // touches too, but only while the pill (and Launcher's own long press) is gone.
         touchZone.interactive = hide && settings.keepCircleToSearch
-        if ((showOnHome || (settings.hidePill && settings.keepCircleToSearch)) && ensureOverlayPermission(service)) {
-            touchZone.show()
-        } else {
-            touchZone.hide()
-        }
 
         if (!hide) touchZone.uncover()
         val hidden = try {
             service.isPillHidden
+        } catch (_: DeadObjectException) {
+            onServiceDead(service)
+            return
         } catch (e: Exception) {
             Log.w(TAG, "isPillHidden failed", e)
             return
@@ -208,6 +303,8 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
     private fun setPillHidden(service: IHideNavService, hidden: Boolean) {
         try {
             service.setPillHidden(hidden)
+        } catch (_: DeadObjectException) {
+            onServiceDead(service)
         } catch (e: Exception) {
             Log.w(TAG, "setPillHidden failed", e)
         }
@@ -216,19 +313,32 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
     private fun ensureKeepAlive(service: IHideNavService) {
         if (exemptedBy === service) {
             if (!keepAliveStarted) {
-                keepAliveStarted = true
-                KeepAliveService.start(context)
+                keepAliveStarted = KeepAliveService.start(context)
             }
             return
         }
-        exemptedBy = service
+        if (exemptingFor === service) return
+        exemptingFor = service
         scope.launch(Dispatchers.IO) {
-            runCatching { service.grantBackgroundExemption(context.packageName) }
-                .onFailure { Log.w(TAG, "grantBackgroundExemption failed", it) }
+            val granted = try {
+                service.grantBackgroundExemption(context.packageName)
+            } catch (_: DeadObjectException) {
+                main.post {
+                    if (exemptingFor === service) exemptingFor = null
+                    onServiceDead(service)
+                }
+                return@launch
+            } catch (e: Exception) {
+                Log.w(TAG, "grantBackgroundExemption failed", e)
+                false
+            }
             main.post {
+                if (exemptingFor === service) exemptingFor = null
+                if (granted && _service.value === service) {
+                    exemptedBy = service
+                }
                 if (wantKeepAlive && !keepAliveStarted) {
-                    keepAliveStarted = true
-                    KeepAliveService.start(context)
+                    keepAliveStarted = KeepAliveService.start(context)
                 }
             }
         }
@@ -240,14 +350,30 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
         KeepAliveService.stop(context)
     }
 
-    private fun ensureOverlayPermission(service: IHideNavService): Boolean {
-        if (AndroidSettings.canDrawOverlays(context)) return true
-        runCatching { service.grantOverlayPermission(context.packageName) }
-        return AndroidSettings.canDrawOverlays(context)
+    private fun requestOverlayPermission(service: IHideNavService) {
+        if (overlayAttemptedFor === service) return
+        overlayAttemptedFor = service
+        scope.launch(Dispatchers.IO) {
+            val granted = try {
+                service.grantOverlayPermission(context.packageName)
+            } catch (_: DeadObjectException) {
+                main.post { onServiceDead(service) }
+                return@launch
+            } catch (e: Exception) {
+                Log.w(TAG, "grantOverlayPermission failed", e)
+                false
+            }
+            main.post {
+                if (_service.value === service && (granted || AndroidSettings.canDrawOverlays(context))) {
+                    apply(service, prefs.settings.value, appInFront.value)
+                }
+            }
+        }
     }
 
     private companion object {
         const val TAG = "HideNav"
         const val REQUEST_CODE = 7
+        const val BIND_TIMEOUT_MS = 5_000L
     }
 }
