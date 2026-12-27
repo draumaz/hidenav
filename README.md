@@ -1,7 +1,7 @@
 # HideNav
 
 Hide the gesture navigation pill on your Pixel without root. Swipe gestures still work,
-and you can keep Circle to Search.
+and you keep Circle to Search.
 
 | Pill shown | Pill hidden |
 | :---: | :---: |
@@ -12,7 +12,7 @@ and you can keep Circle to Search.
 You'll need a Pixel running Android 12 or newer with gesture navigation enabled.
 Tested on a Pixel 9 with Android 17 and Pixel Launcher.
 
-1. Start [Shizuku](https://github.com/RikkaApps/Shizuku) or a compatible fork like Nightzuku.
+1. Start [Shizuku](https://github.com/RikkaApps/Shizuku) or a compatible fork like [Porter](https://github.com/d4rken-org/porter).
 2. Install [HideNav](https://github.com/draumaz/hidenav/releases/latest) and open it.
 3. Tap **Permission needed** to allow Shizuku access, then turn on **Hide navigation pill**.
 
@@ -28,13 +28,13 @@ HideNav will reapply your settings.
 - **Show outside apps** keeps the pill visible on the home screen, in Recents and
   on the lock screen. It fades out when you open an app.
 - **Keep Circle to Search** lets you press and hold where the pill used to be.
-  It takes a little longer than usual.
+  It takes a touch longer than usual.
 
-## Good to know
+## Caveats
 
 - Some apps still leave a gap at the bottom when the pill is hidden.
 - With **Keep Circle to Search** on, an invisible overlay can catch long presses
-  and drags at the bottom centre of the screen, even in fullscreen games.
+  and drags at the bottom center of the screen, even in fullscreen games.
 - If **Show outside apps** stops working, reopen HideNav.
 
 ## Build from source
