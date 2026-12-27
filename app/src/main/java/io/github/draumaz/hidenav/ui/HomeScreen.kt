@@ -81,6 +81,7 @@ import io.github.draumaz.hidenav.ShizukuState
 @Composable
 fun HomeScreen(bridge: ShellBridge, prefs: Prefs) {
     val state by bridge.state.collectAsStateWithLifecycle()
+    val nativeGestures by bridge.nativeGestures.collectAsStateWithLifecycle()
     val settings by prefs.settings.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -134,7 +135,7 @@ fun HomeScreen(bridge: ShellBridge, prefs: Prefs) {
                         subtitle = stringResource(
                             if (settings.hidePill) R.string.show_on_home_detail else R.string.show_on_home_needs_hide
                         ),
-                        shape = segmentShape(1, 3),
+                        shape = segmentShape(1, if (nativeGestures) 2 else 3),
                         enabled = ready && settings.hidePill,
                         checked = settings.showOnHome,
                         onCheckedChange = { on ->
@@ -142,28 +143,31 @@ fun HomeScreen(bridge: ShellBridge, prefs: Prefs) {
                             prefs.update { it.copy(showOnHome = on) }
                         },
                     )
-                    SettingRow(
-                        icon = Icons.Rounded.ImageSearch,
-                        iconShape = MaterialShapes.Cookie9Sided,
-                        title = stringResource(R.string.keep_cts),
-                        subtitle = stringResource(
-                            if (settings.hidePill) R.string.keep_cts_detail else R.string.keep_cts_needs_hide
-                        ),
-                        shape = segmentShape(2, 3),
-                        enabled = ready && settings.hidePill,
-                        checked = settings.keepCircleToSearch,
-                        onCheckedChange = { on ->
-                            toggleFeedback(on)
-                            prefs.update { it.copy(keepCircleToSearch = on) }
-                        },
-                    )
+                    if (!nativeGestures) {
+                        SettingRow(
+                            icon = Icons.Rounded.ImageSearch,
+                            iconShape = MaterialShapes.Cookie9Sided,
+                            title = stringResource(R.string.keep_cts),
+                            subtitle = stringResource(
+                                if (settings.hidePill) R.string.keep_cts_detail else R.string.keep_cts_needs_hide
+                            ),
+                            shape = segmentShape(2, 3),
+                            enabled = ready && settings.hidePill,
+                            checked = settings.keepCircleToSearch,
+                            onCheckedChange = { on ->
+                                toggleFeedback(on)
+                                prefs.update { it.copy(keepCircleToSearch = on) }
+                            },
+                        )
+                    }
 
                     SectionLabel(stringResource(R.string.section_notes))
                     NoteCard(
                         listOf(
                             R.string.note_space_title to R.string.note_space,
                             R.string.note_shizuku_title to R.string.note_shizuku,
-                            R.string.note_cts_title to R.string.note_cts,
+                            if (nativeGestures) R.string.native_cts_title to R.string.native_cts
+                            else R.string.note_cts_title to R.string.note_cts,
                         ),
                     )
                 }

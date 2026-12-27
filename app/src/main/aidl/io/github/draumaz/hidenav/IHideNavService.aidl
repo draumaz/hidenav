@@ -39,4 +39,7 @@ interface IHideNavService {
     // Tells the service whether "show outside apps" is active so it can keep toggling the
     // pill directly if the app process dies before it restarts.
     void setShowOnHome(boolean enabled) = 10;
+
+    // True while the daemon owns the pill directly and Launcher handles all gestures.
+    boolean configureNative(boolean enabled, boolean showOnHome) = 11;
 }

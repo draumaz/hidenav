@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
 enum class ShizukuState { NOT_RUNNING, NEEDS_PERMISSION, CONNECTING, READY, UNSUPPORTED }
@@ -32,6 +33,9 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
     private val _state = MutableStateFlow(ShizukuState.NOT_RUNNING)
     val state: StateFlow<ShizukuState> = _state.asStateFlow()
 
+    private val _nativeGestures = MutableStateFlow(false)
+    val nativeGestures = _nativeGestures.asStateFlow()
+    private val refreshCount = MutableStateFlow(0)
     private val _service = MutableStateFlow<IHideNavService?>(null)
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -41,7 +45,12 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
     private val appInFront = MutableStateFlow<Boolean?>(null)
     private val foregroundListener = object : IForegroundListener.Stub() {
         override fun onAppInFrontChanged(appInFront: Boolean) {
-            main.post { this@ShellBridge.appInFront.value = appInFront }
+            main.post {
+                val service = listeningTo ?: return@post
+                if (_service.value !== service || _nativeGestures.value) return@post
+                this@ShellBridge.appInFront.value = appInFront
+                apply(service, prefs.settings.value, appInFront)
+            }
         }
     }
     /** The service [foregroundListener] is registered with, if any. */
@@ -121,8 +130,22 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
             main.post(::refresh)
         }
         scope.launch {
-            combine(_service, prefs.settings, appInFront) { service, settings, inFront -> Triple(service, settings, inFront) }
-                .collect { (service, settings, appInFront) -> apply(service, settings, appInFront) }
+            combine(_service, prefs.settings, refreshCount) { service, settings, _ -> service to settings }
+                .collect { (service, settings) ->
+                    val native = service != null && withContext(Dispatchers.IO) {
+                        runCatching { service.configureNative(settings.hidePill, settings.showOnHome) }
+                            .onFailure { Log.w(TAG, "Native configuration failed", it) }
+                            .getOrDefault(false)
+                    }
+                    if (_service.value !== service || prefs.settings.value != settings) return@collect
+                    _nativeGestures.value = native
+                    if (native) {
+                        stopKeepAlive()
+                        touchZone.hide()
+                    } else {
+                        apply(service, settings, appInFront.value)
+                    }
+                }
         }
     }
 
@@ -180,7 +203,7 @@ class ShellBridge(private val context: Context, private val prefs: Prefs) {
         _state.value = next
         if (liveService != null) {
             overlayAttemptedFor = null
-            apply(liveService, prefs.settings.value, appInFront.value)
+            refreshCount.value++
         }
     }
 

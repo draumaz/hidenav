@@ -19,6 +19,7 @@ import io.github.draumaz.hidenav.IForegroundListener
 import io.github.draumaz.hidenav.IHideNavService
 import java.lang.reflect.Proxy
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
@@ -73,7 +74,7 @@ class HideNavUserService : IHideNavService.Stub() {
     private var reportedAppInFront: Boolean? = null
     private var watching = false
     private val recheck = Runnable {
-        trackRecents()
+        if (navigation == null) trackRecents()
         checkForeground()
         if (appDied) scheduleRespawn()
     }
@@ -136,6 +137,54 @@ class HideNavUserService : IHideNavService.Stub() {
 
     private fun processName(pid: Int): String =
         java.io.File("/proc/$pid/cmdline").readText().substringBefore('\u0000')
+
+    private var navigation: NavigationLayer? = null
+    private var nativeUnavailable = false
+
+    override fun configureNative(enabled: Boolean, showOnHome: Boolean): Boolean {
+        if (android.os.Build.VERSION.SDK_INT != 37 || android.os.Build.MANUFACTURER != "Google") return false
+        val configure = FutureTask {
+            if (!enabled) {
+                navigation?.let {
+                    navigation = null
+                    this.showOnHome = false
+                    hidden = false
+                    it.close()
+                }
+                return@FutureTask false
+            }
+            if (nativeUnavailable) return@FutureTask false
+            try {
+                if (navigation == null) {
+                    val observer = eventListener(Class.forName("android.window.IDisplayAreaOrganizer")) {
+                        handler.post { navigation?.onDisplayChanged() }
+                    }
+                    navigation = NavigationLayer(handler, activityTasks,
+                        service("overlay", "android.content.om.IOverlayManager"), observer)
+                    navigation!!.open()
+                }
+                this.showOnHome = showOnHome
+                reportedAppInFront = null
+                if (showOnHome) {
+                    startWatching()
+                    checkForeground()
+                } else {
+                    navigation!!.setHidden(true)
+                    hidden = true
+                }
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "Native navigation unavailable, using compatibility mode", t)
+                runCatching { navigation?.close() }.onFailure { Log.w(TAG, "Cannot release organizer", it) }
+                navigation = null
+                nativeUnavailable = true
+                hidden = false
+                false
+            }
+        }
+        check(handler.post(configure))
+        return configure.get()
+    }
 
     override fun destroy() {
         handler.removeCallbacksAndMessages(null)
@@ -322,6 +371,9 @@ class HideNavUserService : IHideNavService.Stub() {
         appToken = null
         appDeath = null
         foregroundListener = null
+        // The process may have died after receiving the event but before finishing its fade.
+        reportedAppInFront = null
+        checkForeground()
         appDied = true
         // A process that ran a while was killed for memory; one that died straight after a
         // restart is probably crashing, so back off instead of restarting it in a loop.
@@ -436,6 +488,15 @@ class HideNavUserService : IHideNavService.Stub() {
         if (appInFront == reportedAppInFront) return
         reportedAppInFront = appInFront
         Log.d(TAG, "appInFront=$appInFront")
+        navigation?.let { layer ->
+            runCatching { layer.setHidden(appInFront, animate = true) }
+                .onSuccess { hidden = appInFront }
+                .onFailure {
+                    reportedAppInFront = null
+                    Log.w(TAG, "Cannot update navigation layer", it)
+                }
+            return
+        }
         if (listener != null) {
             try {
                 listener.onAppInFrontChanged(appInFront)

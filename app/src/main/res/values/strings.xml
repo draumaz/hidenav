@@ -29,6 +29,8 @@
     <string name="note_space">Without root, the system keeps telling apps a 24 dp navigation bar is there. Most apps already draw behind it, so hiding the pill frees the space visually, but an app that pads its own bottom bar will still leave a small gap.</string>
     <string name="note_shizuku_title">The pill comes back if Shizuku stops</string>
     <string name="note_shizuku">HideNav reapplies your settings whenever Shizuku starts, including after a reboot.</string>
+    <string name="native_cts_title">Circle to Search uses your system setting</string>
+    <string name="native_cts">If enabled in Android, press and hold where the pill used to be.</string>
     <string name="note_cts_title">Circle to Search takes a moment longer</string>
     <string name="note_cts">With the pill hidden, Launcher ignores long presses, so HideNav replays one for it. Expect about two thirds of a second instead of half.</string>
 
